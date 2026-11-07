@@ -1034,3 +1034,8 @@ ggplot(
   )
 ```
 
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+ChatGPT was used to help write and improve codes in this project (mostly in task 5 and task 6), but all non-code text was written by me without the use of any Generative AI tools. 
+
+:::
