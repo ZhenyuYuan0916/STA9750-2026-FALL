@@ -1,5 +1,1036 @@
 ---
-title: "Mini-Project Placeholder"
+title: "Mini-Project 2: Identifying Environmentally Responsible US Public Transit Systems"
+author: "Zhenyu Yuan"
 ---
 
-This is a placeholder for STA9750 Mini-Project 2. Check back soon for more!
+## Task 1 
+```{r}
+library(tidyverse)
+library(stringr)
+library(httr2)
+library(rvest)
+
+get_eia_sep <- function(state, abbr){
+    library(tidyverse)
+    library(stringr)
+    library(httr2)
+    library(rvest)
+    library(fs)
+  
+    state_formatted <- str_to_lower(state) |> str_replace_all("\\s", "")
+    
+    dir_name <- fs::path("data", "mp02")
+    file_name <- fs::path(dir_name, state_formatted)
+    
+    fs::dir_create(dir_name, recurse=TRUE)
+    
+    if(!fs::file_exists(file_name)){
+        BASE_URL <- "https://www.eia.gov"
+        RESPONSE <- request(BASE_URL) |> 
+          req_url_path("electricity", 
+                       "state", 
+                       state_formatted) |>
+          req_headers(
+            `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0"
+            ) |>   
+          req_retry(
+                max_tries = 4, 
+          ) |>
+          req_perform(file_name)
+    
+        resp_check_status(RESPONSE)
+    }
+    
+    TABLE <- read_html(file_name) |> 
+        html_element("table") |> 
+        html_table() |>
+        mutate(Item = str_to_lower(Item))
+    
+    if("U.S. rank" %in% colnames(TABLE)){
+        TABLE <- TABLE |> rename(Rank = `U.S. rank`)
+    }
+    
+    CO2_MWh <- TABLE |> 
+        filter(Item == "carbon dioxide (lbs/mwh)") |>
+        pull(Value) |> 
+        str_replace_all(",", "") |>
+        as.numeric()
+    
+    PRIMARY <- TABLE |> 
+        filter(Item == "primary energy source") |> 
+        pull(Rank)
+    
+    RATE <- TABLE |>
+        filter(Item == "average retail price (cents/kwh)") |>
+        pull(Value) |>
+        as.numeric()
+    
+    GENERATION_MWh <- TABLE |>
+        filter(Item == "net generation (megawatthours)") |>
+        pull(Value) |>
+        str_replace_all(",", "") |>
+        as.numeric()
+    
+    data.frame(CO2_MWh               = CO2_MWh, 
+               primary_source        = PRIMARY,
+               electricity_price_MWh = RATE * 10, # / 100 cents to dollars &
+               # * 1000 kWh to MWH 
+               generation_MWh        = GENERATION_MWh, 
+               state                 = state, 
+               abbreviation          = abbr
+    )
+}
+
+EIA_SEP_REPORT <- map2(state.name, state.abb, get_eia_sep) |> list_rbind()
+```
+
+```{r}
+load_ntd_energy <- function(){
+  library(readxl)
+  library(httr2)
+  library(tidyverse)
+  library(fs)
+  
+  # Create 'data/mp02' directory if not already present
+  DATA_DIR <- fs::path("data", "mp02")
+  fs::dir_create(DATA_DIR, recurse=TRUE)
+
+  NTD_ENERGY_FILE <- fs::path(DATA_DIR, "2025_ntd_energy.xlsx")
+
+  if(!fs::file_exists(NTD_ENERGY_FILE)){
+    library(httr2)
+  
+    request("https://www.transit.dot.gov/") |>
+      req_url_path("sites",
+                   "fta.dot.gov",
+                   "files",
+                   "2026-09",
+                   "2025 Energy Consumption_260806.xlsx") |> 
+      req_headers(
+        `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0") |> 
+      req_perform(NTD_ENERGY_FILE)
+  }
+  
+  if(file.info(NTD_ENERGY_FILE)$size < 1e4){
+        cat("I was unable to download the NTD Energy File. Please try again.\n")
+        stop("Download failed. Please delete the corrupted file by running `unlink('data/mp02/2025_ntd_energy.xlsx')` and try again.")
+    }
+
+  to_numeric_fill_0 <- function(x){
+    x <- if_else(x == "-", NA, x)
+    replace_na(as.numeric(x), 0)
+  }
+
+  read_excel(NTD_ENERGY_FILE) |> 
+    select(-c(`Reporter Type`, 
+              `Reporting Module`, 
+              `Gallons of Other Fuel`, 
+              `Other Fuel Description`)) |>
+    mutate(across(-c(`Agency Name`, 
+                     `Mode`,
+                     `TOS`), 
+                  to_numeric_fill_0)) |>
+    group_by(`NTD ID`, `Mode`, `Agency Name`) |>
+    summarize(across(where(is.numeric), sum), 
+              .groups = "keep") |>
+    mutate(ENERGY = sum(c_across(c(where(is.numeric))))) |>
+    filter(ENERGY > 0) |>
+    select(-ENERGY) |>
+    ungroup()
+}
+
+NTD_ENERGY <- load_ntd_energy()
+```
+```{r}
+load_ntd_service <- function(){
+  library(httr2)
+  library(tidyverse)
+  library(fs)
+  
+  # Create 'data/mp02' directory if not already present
+  DATA_DIR <- fs::path("data", "mp02")
+  fs::dir_create(DATA_DIR, recurse=TRUE)
+
+  NTD_SERVICE_FILE <- fs::path(DATA_DIR, "2025_ntd_service.csv")
+
+  if(!fs::file_exists(NTD_SERVICE_FILE)){
+    library(httr2)
+  
+    request("https://data.transportation.gov/resource/4fir-qbim.csv") |>
+      req_url_query(`$query`=paste(
+        "SELECT  `_5_digit_ntd_id` AS `NTD_ID`", 
+        "`max_agency` AS `AGENCY`",
+        "`max_reporter_type` AS `reporter_type`",
+        "`max_organization_type` AS `organization_type`",
+        "`max_city` AS `city`",
+        "`max_state` AS `state`",
+        "`mode`",
+        "`type_of_service`",
+        "`max_primary_uza_code` as `uza_code`",
+        "`max_primary_uza_name` as `uza_name`",
+        "`max_primary_uza_area_sq_miles` as `uza_sq_miles`",
+        "`max_primary_uza_population` as `uza_population`",
+        "`max_service_area_sq_miles` as `service_area_sq_miles`",
+        "`max_service_area_population` as `service_area_population`",
+        "`questionable_record` as `flagged_likely_inaccurate`",
+        "`sum_unlinked_passenger_trips_upt` as `total_upt`",
+        "`sum_passenger_miles` WHERE caseless_one_of(`report_year`, '2025') limit 50000", 
+        sep=",")) |>
+      req_headers(
+        `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0") |> 
+      req_perform(NTD_SERVICE_FILE)
+  }
+  
+  if(file.info(NTD_SERVICE_FILE)$size < 1e4){
+        cat("I was unable to download the NTD Service File. Please try again.\n")
+        stop("Download failed. Please delete the corrupted file by running `unlink('data/mp02/2025_ntd_service.xlsx')` and try again.")
+    }
+
+  read_csv(NTD_SERVICE_FILE) |>
+    mutate(flagged_likely_inaccurate = !is.na(flagged_likely_inaccurate))
+}
+
+NTD_SERVICE <- load_ntd_service()
+```
+
+
+## Task 2
+```{r}
+NTD_ENERGY <- NTD_ENERGY |>
+  mutate(Mode = recode_values(Mode,
+    "AR" ~ "Alaska Railroad",
+    "CB" ~ "Commuter Bus",
+    "CC" ~ "Cable Car",
+    "CR" ~ "Commuter Rail",
+    "DR" ~ "Demand Response",
+    "FB" ~ "Ferryboat",
+    "HR" ~ "Heavy Rail",
+    "IP" ~ "Inclined Plane",
+    "LR" ~ "Light Rail",
+    "MB" ~ "Bus",
+    "MG" ~ "Monorail/Automated Guideway",
+    "RB" ~ "Bus Rapid Transit",
+    "SR" ~ "Streetcar Rail",
+    "TB" ~ "Trolleybus",
+    "TR" ~ "Aerial Tramway",
+    "VP" ~ "Vanpool",
+    "YR" ~ "Hybrid Rail",
+    default = "Unknown"
+  ))
+```
+I used distinct(Mode) and arrange(Mode) to find all 17 abbreviations, then changed each one by hand to their full names
+
+
+## Task 3
+### Q1: Which 5 states have the most expensive retail electricity? 
+```{r}
+EIA_SEP_REPORT |>
+  slice_max(electricity_price_MWh, n = 5) |>
+  ggplot(aes(
+    x = reorder(state, electricity_price_MWh),
+    y = electricity_price_MWh
+  )) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Five States with the Highest Electricity Prices",
+    x = "State",
+    y = "Electricity Price ($/MWh)",
+    caption = "Source: U.S. Energy Information Administration"
+  ) +
+  theme_minimal()
+```
+The five states with the highest electricity prices are Hawaii, California, Connecticut, Rhode Island, and Massachusetts. Among all 5 states, Hawaii has the highest electricity price. 
+
+### Q2: Which 5 states have the ‘dirtiest’ electricity mix?
+```{r}
+EIA_SEP_REPORT |>
+  slice_max(CO2_MWh, n = 5, with_ties = FALSE) |>
+  mutate(
+    CO2_MWh = scales::comma(CO2_MWh)
+  ) |>
+  select(
+    State = state,
+    `CO2 Emissions (lbs/MWh)` = CO2_MWh,
+    `Primary Energy Source` = primary_source
+  ) |>
+  knitr::kable(
+    caption = "Five States with the Dirtiest Electricity",
+    align = c("l", "r", "l"),
+    format = "html"
+  )
+```
+West Virginia, Kentucky,Wyoming, Missouri, and Hawaii have the highest CO₂ emissions per MWh of electricity produced. 
+
+### Q3: On average, how many pounds of CO2 are emitted per MWh of electricity produced in the US? 
+```{r}
+avg_co2 <- weighted.mean(
+  EIA_SEP_REPORT$CO2_MWh,
+  EIA_SEP_REPORT$generation_MWh,
+  na.rm = TRUE
+)
+```
+The generation-weighted average CO₂ emissions are `r round(avg_co2, 2)` lbs/MWh.
+
+### Q4: What are the three rarest primary energy sources in the US? What is the associated cost of electricity associated with each source and in what states are they used?
+```{r}
+# Find the three least common primary energy sources
+rare_sources <- EIA_SEP_REPORT |>
+  count(primary_source) |>
+  arrange(n) |>
+  slice_head(n = 3) |>
+  pull(primary_source)
+
+# Create the final table
+EIA_SEP_REPORT |>
+  filter(primary_source %in% rare_sources) |>
+  arrange(primary_source, state) |>
+  select(
+    `Primary Energy Source` = primary_source,
+    State = state,
+    `Electricity Price ($/MWh)` = electricity_price_MWh
+  ) |>
+  knitr::kable(
+    caption = "Three Rarest Primary Electricity Sources in the US",
+    digits = 2,
+    align = c("l", "l", "r")
+  )
+```
+Petroleum is the least common primary electricity source,appearing only in Hawaii,where electricity costs $380 per MWH. Wind and hydroelectric power each serve as the primary source in four states. Electricity prices vary across these states. It means that the primary generation source alone does not determine retail electricity costs.
+
+### Q5: How many times cleaner is NY’s energy mix than that of Texas? 
+```{r}
+texas_co2 <- EIA_SEP_REPORT |>
+  filter(state == "Texas") |>
+  pull(CO2_MWh)
+
+ny_co2 <- EIA_SEP_REPORT |>
+  filter(state == "New York") |>
+  pull(CO2_MWh)
+
+cleaner_ratio <- texas_co2 / ny_co2
+
+round(cleaner_ratio, 2)
+```
+
+New York's electricity is approximately `r round(cleaner_ratio, 2)` times cleaner than Texas's in terms of CO₂ emissions per MWh. 
+
+### Q6: Which five transit agencies used the most gallons of fuel (all sources) and how did it breakdown by type? 
+```{r}
+fuel_data <- NTD_ENERGY |>
+  group_by(`Agency Name`) |>
+  summarize(
+    across(starts_with("Gallons"), sum),
+    .groups = "drop"
+  ) |>
+  mutate(
+    Total_Gallons = rowSums(
+      across(starts_with("Gallons"))
+    )
+  )
+
+top5_agencies <- fuel_data |>
+  slice_max(Total_Gallons, n = 5, with_ties = FALSE)
+
+top5_agencies |>
+  select(
+    Agency = `Agency Name`,
+    Total_Gallons,
+    where(~ is.numeric(.) && any(. != 0))
+  ) |>
+  knitr::kable(
+    caption = "Five US Transit Agencies with the Highest Fuel Consumption",
+    digits = 0,
+    format.args = list(big.mark = ",")
+  )
+```
+The top 5 agencies used the most gallons of fuel are listed on the table. Diesel is the dominant fuel source for four of the five agencies.Los Angeles Metro stands out because almost all its reported fuel consumption comes from compressed natural gas rather than diesel. However, total fuel consumption alone does not measure environmental efficiency.
+
+### Q7: Across all US public transit, visualize the amounts of each type of fuel used
+```{r}
+fuel_totals <- NTD_ENERGY |>
+  select(starts_with("Gallons")) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "Fuel_Type",
+    values_to = "Gallons"
+  ) |>
+  group_by(Fuel_Type) |>
+  summarize(
+    Total_Gallons = sum(Gallons, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  filter(Total_Gallons > 0) |>
+  arrange(desc(Total_Gallons))
+
+ggplot(fuel_totals,
+       aes(x = reorder(Fuel_Type, Total_Gallons),
+           y = Total_Gallons)) +
+  geom_col(fill = "#287D8E") +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::label_comma()
+  ) +
+  labs(
+    title = "Fuel Consumption Across US Public Transit",
+    subtitle = "Total gallons consumed by fuel type",
+    x = NULL,
+    y = "Total Gallons",
+    caption = "Source: National Transit Database, 2025"
+  ) +
+  theme_minimal()
+```
+Diesel dominates US public transit fuel consumption, at approximately 440 million gallons. It indicates that US public transit remains heavily dependent on fossil fuels. Compression natural gas and gasoline are the second and third largest fuel sources. Together these three fuels account for the vast majority of reported fuel consumption.
+
+### Q8: What is the least commonly used fuel source for US public transit?
+```{r}
+least_used_fuel <- fuel_totals |>
+  slice_min(Total_Gallons, n = 1, with_ties = FALSE) |>
+  pull(Fuel_Type)
+
+least_used_amount <- fuel_totals |>
+  slice_min(Total_Gallons, n = 1, with_ties = FALSE) |>
+  pull(Total_Gallons)
+```
+The least commonly used fuel source by reported volume is `r least_used_fuel`, with `r scales::comma(least_used_amount)` gallons consumed.
+
+## Task 4
+### How many UPTs were recorded in states where the primary energy source was nuclear power?
+```{r}
+nuclear_states <- EIA_SEP_REPORT |>
+  filter(primary_source == "Nuclear") |>
+  select(abbreviation)
+
+nuclear_upt <- NTD_SERVICE |>
+  inner_join(
+    nuclear_states,
+    by = c("state" = "abbreviation")
+  ) |>
+  summarize(
+    Total_UPT = sum(total_upt, na.rm = TRUE)
+  ) |>
+  pull(Total_UPT)
+
+nuclear_upt
+```
+States where nuclear power is the primary electricity source recorded `r scales::comma(nuclear_upt)` unlinked passenger trips (UPTs).
+
+### In what metro area were the most gallons of bio-diesel used by public transit agencies?
+```{r}
+biodiesel_by_metro <- NTD_ENERGY |>
+  mutate(`NTD ID` = as.character(`NTD ID`)) |>
+  group_by(`NTD ID`) |>
+  summarize(
+    Biodiesel = sum(`Gallons of Bio-Diesel`, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  inner_join(
+    NTD_SERVICE |>
+      select(NTD_ID, uza_name) |>
+      distinct(),
+    by = c("NTD ID" = "NTD_ID")
+  ) |>
+  group_by(uza_name) |>
+  summarize(
+    Total_Biodiesel = sum(Biodiesel),
+    .groups = "drop"
+  ) |>
+  arrange(desc(Total_Biodiesel))
+
+biodiesel_by_metro |>
+  slice_head(n = 5) |>
+  knitr::kable(
+    caption = "Top Five Metro Areas by Biodiesel Consumption",
+    digits = 0,
+    format.args = list(big.mark = ",")
+  )
+```
+Los Angeles–Long Beach–Anaheim, CA recorded the highest biodiesel consumption among US metropolitan areas, with 9,466,431 gallons.
+
+## Task 5
+```{r}
+service_by_mode <- NTD_SERVICE |>
+  mutate(
+    mode = recode_values(
+      mode,
+      "AR" ~ "Alaska Railroad",
+      "CB" ~ "Commuter Bus",
+      "CC" ~ "Cable Car",
+      "CR" ~ "Commuter Rail",
+      "DR" ~ "Demand Response",
+      "FB" ~ "Ferryboat",
+      "HR" ~ "Heavy Rail",
+      "IP" ~ "Inclined Plane",
+      "LR" ~ "Light Rail",
+      "MB" ~ "Bus",
+      "MG" ~ "Monorail/Automated Guideway",
+      "RB" ~ "Bus Rapid Transit",
+      "SR" ~ "Streetcar Rail",
+      "TB" ~ "Trolleybus",
+      "TR" ~ "Aerial Tramway",
+      "VP" ~ "Vanpool",
+      "YR" ~ "Hybrid Rail",
+      default = "Unknown"
+    )
+  ) |>
+  group_by(NTD_ID, mode) |>
+  summarize(
+    state = first(state),
+    total_upt = sum(total_upt, na.rm = TRUE),
+    sum_passenger_miles = sum(sum_passenger_miles, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+TRANSIT_EMISSIONS <- NTD_ENERGY |>
+  mutate(`NTD ID` = sprintf("%05d", as.integer(`NTD ID`))) |>
+  left_join(
+    service_by_mode,
+    by = c("NTD ID" = "NTD_ID", "Mode" = "mode")
+  ) |>
+  left_join(
+    EIA_SEP_REPORT |>
+      select(abbreviation, CO2_MWh),
+    by = c("state" = "abbreviation")
+  )
+```
+```{r}
+TRANSIT_EMISSIONS <- TRANSIT_EMISSIONS |>
+  mutate(
+    Electricity_kWh =
+      `Kilowatt hours of Electric Battery` +
+      `Kilowatt hours of Electric Propulsion`,
+
+    Electricity_CO2_lbs =
+      Electricity_kWh / 1000 * CO2_MWh
+  )
+```
+
+```{r}
+TRANSIT_EMISSIONS <- TRANSIT_EMISSIONS |>
+  mutate(
+    Diesel_CO2_lbs =
+      `Gallons of Diesel Fuel` * 22.45,
+
+    Gasoline_CO2_lbs =
+      `Gallons of Gasoline` * 20.86,
+
+    Biodiesel_CO2_lbs =
+      `Gallons of Bio-Diesel` * 20.83,
+
+    Bunker_CO2_lbs =
+      `Gallons of Bunker Fuel` * 24.78,
+
+    Ethanol_CO2_lbs =
+      `Gallons of Ethanol` * 12.68,
+
+    Kerosene_CO2_lbs =
+      `Gallons of Kerosene` * 21.78,
+
+    LNG_CO2_lbs =
+      `Gallons of Liquified Nat Gas` * 9.92,
+
+    LPG_CO2_lbs =
+      `Gallons of Liquified Petroleum Gas` * 12.68
+  )
+```
+
+```{r}
+TRANSIT_EMISSIONS <- TRANSIT_EMISSIONS |>
+  mutate(
+    CNG_CO2_lbs =
+      `Gallons of Compressed Natural Gas` * 0.114 * 116.65,
+    Hydrogen_CO2_lbs = 0
+  )
+```
+
+```{r}
+TRANSIT_EMISSIONS <- TRANSIT_EMISSIONS |>
+  mutate(
+    Electricity_CO2_lbs = if_else(
+      Electricity_kWh == 0,
+      0,
+      Electricity_CO2_lbs
+    ),
+    Total_CO2_lbs =
+      Electricity_CO2_lbs +
+      Diesel_CO2_lbs +
+      Gasoline_CO2_lbs +
+      Biodiesel_CO2_lbs +
+      Bunker_CO2_lbs +
+      Ethanol_CO2_lbs +
+      Kerosene_CO2_lbs +
+      LNG_CO2_lbs +
+      LPG_CO2_lbs +
+      CNG_CO2_lbs +
+      Hydrogen_CO2_lbs
+  )
+```
+
+```{r}
+TRANSIT_EMISSIONS <- TRANSIT_EMISSIONS |>
+  mutate(
+    CO2_per_trip = if_else(
+      total_upt > 0,
+      Total_CO2_lbs / total_upt,
+      NA_real_
+    ),
+    CO2_per_passenger_mile = if_else(
+      sum_passenger_miles > 0,
+      Total_CO2_lbs / sum_passenger_miles,
+      NA_real_
+    )
+  )
+```
+For task 5, I joined three datasets (NTD_SERVICE, NTD_ENERGY, and EIA_SEP_REPORT) using agency IDs, transit modes, and state information. Next,I estimated CO2 emissions from electricity and different fuel sources using EIA emission factors and additional conversion estimates. I then calculated total CO2 emissions for each agency and transit mode. 
+
+```{r}
+TRANSIT_EMISSIONS |>
+  select(
+    `Agency Name`,
+    Mode,
+    state,
+    `Gallons of Diesel Fuel`,
+    `Gallons of Gasoline`,
+    `Gallons of Compressed Natural Gas`,
+    CO2_MWh,
+    Total_CO2_lbs
+  ) |>
+  head(10) |>
+  knitr::kable(
+    caption = "Transit Agency Emissions Data"
+  )
+```
+```{r}
+mode_efficiency <- TRANSIT_EMISSIONS |>
+  filter(
+    !is.na(Total_CO2_lbs),
+    sum_passenger_miles > 0
+  ) |>
+  group_by(Mode) |>
+  summarize(
+    Total_CO2 = sum(Total_CO2_lbs),
+    Total_Passenger_Miles = sum(sum_passenger_miles),
+    .groups = "drop"
+  ) |>
+  mutate(
+    CO2_per_mile = Total_CO2 / Total_Passenger_Miles
+  )
+
+ggplot(mode_efficiency,
+       aes(x = reorder(Mode, CO2_per_mile),
+           y = CO2_per_mile)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "CO2 Emissions per Passenger-Mile by Transit Mode",
+    subtitle = "Estimated operational emissions across US transit agencies",
+    x = "Transit Mode",
+    y = "Pounds of CO2 per Passenger-Mile",
+    caption = "Source: NTD and EIA"
+  ) +
+  theme_minimal()
+```
+I then created a bar chart comparing emissions efficiency across transit modes. Four records with missing electricity emission factors were excluded from the final comparison. Demand Response and Ferryboat have the highest estimated CO2 emissions per passenger-mile, while Heavy Rail has the lowest among the included transit modes. This suggests that transit modes carrying more passengers over a given distance may achieve lower emissions per passenger-mile.However, these estimates depend on fuel conversion assumptions and exclude records with incomplete emissions data.
+
+Emission estimates are based on published fuel conversion factors and assumptions where exact fuel specifications are unavailable. CNG consumption is treated as gasoline-gallon equivalents. Four records with electricity consumption but unavailable state-level electricity emission factors were excluded from the comparison. Therefore, the results represent estimated operational CO2 emissions rather than complete lifecycle emissions.
+
+## Task 6
+### Green Transit Agency Award 
+```{r}
+AGENCY_EMISSIONS <- TRANSIT_EMISSIONS |>
+  group_by(`NTD ID`) |>
+  summarize(
+    Agency = first(`Agency Name`),
+    state = first(state),
+    Total_CO2_lbs = if (any(is.na(Total_CO2_lbs))) {
+      NA_real_
+    } else {
+      sum(Total_CO2_lbs)
+    },
+    Total_UPT = sum(total_upt, na.rm = TRUE),
+    Total_Passenger_Miles = sum(sum_passenger_miles, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    CO2_per_UPT = if_else(
+      Total_UPT > 0,
+      Total_CO2_lbs / Total_UPT,
+      NA_real_
+    ),
+    CO2_per_Passenger_Mile = if_else(
+      Total_Passenger_Miles > 0,
+      Total_CO2_lbs / Total_Passenger_Miles,
+      NA_real_
+    )
+  )
+
+AGENCY_EMISSIONS |>
+  summarize(
+    total_agencies = n(),
+    missing_emissions = sum(is.na(Total_CO2_lbs)),
+    missing_per_UPT = sum(is.na(CO2_per_UPT)),
+    missing_per_mile = sum(is.na(CO2_per_Passenger_Mile))
+  )
+
+```
+
+```{r}
+
+GREENEST_AGENCIES <- AGENCY_EMISSIONS |>
+  filter(
+    Total_UPT >= 1000000,
+    !is.na(CO2_per_UPT),
+    !is.na(CO2_per_Passenger_Mile)
+  )
+
+GREENEST_AGENCIES |>
+  arrange(CO2_per_Passenger_Mile) |>
+  select(
+    Agency,
+    state,
+    Total_UPT,
+    CO2_per_UPT,
+    CO2_per_Passenger_Mile
+  ) |>
+  head(10) |>
+  knitr::kable(
+    digits = 3,
+    caption = "Top 10 Greenest Transit Agencies by CO2 per Passenger-Mile"
+  )
+
+```
+```{r}
+
+GREENEST_AGENCIES |>
+  arrange(CO2_per_UPT) |>
+  select(
+    Agency,
+    state,
+    Total_UPT,
+    CO2_per_UPT,
+    CO2_per_Passenger_Mile
+  ) |>
+  head(10) |>
+  knitr::kable(
+    digits = 3,
+    caption = "Top 10 Greenest Transit Agencies by CO2 per UPT"
+  )
+
+```
+```{r}
+
+TRANSIT_EMISSIONS |>
+  filter(`Agency Name` == "City of Seattle") |>
+  select(
+    `Agency Name`,
+    Mode,
+    Total_CO2_lbs,
+    total_upt,
+    sum_passenger_miles,
+    Electricity_kWh,
+    `Gallons of Diesel Fuel`,
+    `Gallons of Gasoline`,
+    `Gallons of Compressed Natural Gas`
+  ) |>
+  knitr::kable(
+    caption = "City of Seattle Emissions Verification"
+  )
+
+```
+To determine the Greenest Transit Agency Award winner, I aggregated total CO2 emissions and transit usage across all modes for each agency.I then calculated emissions per unlinked passenger trip (UPT) and per passenger-mile to compare environmental efficiency. After filtering out smaller agencies with fewer then one million annual trips, I ranked the agencies by both metrics. City of Seattle ranked first in both categories. I also examined its fuel consumption data to verify the results. 
+
+
+**Winner: City of Seattle, Washington**
+
+City of Seattle earns the Greenest Transit Agency Award with the lowest estimated CO₂ emissions among qualifying agencies on both measures: 0.058 pounds per passenger trip and 0.064 pounds per passenger-mile. Its electricity-powered transit service demonstrates how low-emission transportation can deliver efficient passenger mobility.
+
+### Electric Transir Leadership Award
+```{r}
+electricity_efficiency <- TRANSIT_EMISSIONS |>
+  group_by(`Agency Name`, state) |>
+  summarize(
+    Total_Electricity_kWh = sum(Electricity_kWh, na.rm = TRUE),
+    Total_Electricity_CO2 = sum(Electricity_CO2_lbs, na.rm = TRUE),
+    Total_Passenger_Miles = sum(sum_passenger_miles, na.rm = TRUE),
+    Total_UPT = sum(total_upt, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  filter(
+    Total_UPT >= 1000000,
+    Total_Passenger_Miles > 0,
+    Total_Electricity_kWh > 0,
+    Total_Electricity_CO2 > 0
+  ) |>
+  mutate(
+    Electricity_CO2_per_Mile =
+      Total_Electricity_CO2 / Total_Passenger_Miles
+  ) |>
+  arrange(Electricity_CO2_per_Mile)
+
+electricity_efficiency |> head(10)
+```
+```{r}
+electricity_efficiency |>
+  select(
+    `Agency Name`,
+    Total_Electricity_kWh,
+    Total_Electricity_CO2,
+    Total_Passenger_Miles,
+    Electricity_CO2_per_Mile
+  ) |>
+  head(10)
+```
+```{r}
+electrification <- TRANSIT_EMISSIONS |>
+  group_by(`Agency Name`, state) |>
+  summarize(
+    Total_UPT = sum(total_upt, na.rm = TRUE),
+    Total_Passenger_Miles = sum(sum_passenger_miles, na.rm = TRUE),
+    Electric_Passenger_Miles = sum(
+      if_else(
+        Mode %in% c(
+          "Heavy Rail",
+          "Light Rail",
+          "Streetcar Rail",
+          "Trolleybus",
+          "Monorail/Automated Guideway"
+        ),
+        sum_passenger_miles,
+        0
+      ),
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  filter(
+    Total_UPT >= 1000000,
+    Total_Passenger_Miles > 0
+  ) |>
+  mutate(
+    Electrification_Pct =
+      Electric_Passenger_Miles / Total_Passenger_Miles * 100
+  ) |>
+  arrange(desc(Electrification_Pct))
+
+electrification |> head(10)
+```
+```{r}
+electrification |>
+  arrange(
+    desc(Electrification_Pct),
+    desc(Electric_Passenger_Miles)
+  ) |>
+  select(
+    `Agency Name`,
+    state,
+    Total_UPT,
+    Electric_Passenger_Miles,
+    Electrification_Pct
+  ) |>
+  head(10)
+```
+```{r}
+TRANSIT_EMISSIONS |>
+  filter(grepl("San Francisco Bay Area Rapid Transit", `Agency Name`)) |>
+  select(
+    `Agency Name`,
+    Mode,
+    Electricity_kWh,
+    `Gallons of Diesel Fuel`,
+    `Gallons of Gasoline`,
+    Total_CO2_lbs
+  )
+```
+I calculated the percentage of passenger-miles traveled on electric powered transit modes for each agency, excluding the ones with fewer than one million annual trips. I verified the winner's reported electricity consumption and confirmed no diesel or gasoline usage in its reported modes. 
+
+
+**Winner: San Francisco Bay Area Rapid Transit District, California**
+
+It has an estimated 100% electrification rate across its reported transit modes and approximately 794.5 million electric passenger-miles, the highest among qualifying agencies with the same electrification rate.
+
+### Task 7
+```{r}
+# Award 1: Greenest Transit Agency - Reference Values
+
+AGENCY_EMISSIONS |>
+  filter(
+    Total_UPT >= 1000000,
+    !is.na(CO2_per_UPT),
+    !is.na(CO2_per_Passenger_Mile)
+  ) |>
+  summarize(
+    Median_CO2_per_UPT = median(CO2_per_UPT),
+    Median_CO2_per_Mile = median(CO2_per_Passenger_Mile),
+    Number_of_Agencies = n()
+  )
+
+
+# Award 2: Electric Transit Leadership - Reference Values
+
+electrification |>
+  filter(
+    Total_UPT >= 1000000,
+    !is.na(Electrification_Pct)
+  ) |>
+  summarize(
+    Median_Electrification = median(Electrification_Pct),
+    Number_of_Agencies = n()
+  )
+```
+Among the 284 qualifying transit agencies, the median CO2 emissions were 4.38 pounds per passenger trip and 0.942 pounds per passenger-mile. In comparison, **the City of Seattle** recorded just 0.058 pounds per trip and 0.064 pounds per passenger-mile, approximately 98.7% and 93.2% lower than the respective medians. These results support Seattle's selection as the Greenest Transit Agency.
+
+Among the 285 transit agencies with at least one million annual passenger trips, the median estimated electrification rate was 0%. **The San Francisco Bay Area Rapid Transit District** achieved 100% estimated electrification, with approximately 794.5 million electric passenger-miles. This confirms San Francisco Bay Area Rapid Transit's extensive use of electric transit. 
+
+### Transit Award Press Release
+
+# GTA IV Green Transit Awards: Seattle and BART Recognized for Environmental Leadership
+
+*Two transit agencies stand out for their low carbon emissions and commitment to electric transportation.*
+
+The GIA Green Transit Awards recognize public transportation agencies with strong environmental performance. Using data from the National Transit Database (NTD) and the U.S. Energy Information Administration (EIA), this analysis evaluates transit agencies based on estimated operational carbon emissions, passenger usage, and electrification. Agencies with at least one million annual passenger trips were considered to ensure insightful comparisons.
+
+## Greenest Transit Agency Award-- City of Seattle, Washington
+
+The **City of Seattle** receives the Greenest Transit Agency Award for achieving the lowest estimated CO2 emissions per passenger trip and per passenger-mile among other agencies candidates. 
+
+To evaluate environmental efficiency, each agency's estimated total operational CO₂ emissions were divided by its total unlinked passenger trips (UPT) and passenger-miles, respectively.
+
+Seattle recorded just **0.058 pounds of CO2 per passenger trip** and **0.064 pounds per passenger-mile**. Among 284 qualifying agencies, the corresponding medians were 4.38 and 0.942 pounds. Seattle's emissions were approximately **98.7% and 93.2% lower**, respectively, showing its exceptionally low estimated carbon emissions relative to passenger usage.
+
+```{r}
+#| echo: false
+#| warning: false
+#| fig-width: 9
+#| fig-height: 5
+
+library(tidyverse)
+
+comparison <- data.frame(
+  Agency = c("City of Seattle", "Median Agency"),
+  CO2 = c(0.064, 0.942)
+)
+
+ggplot(comparison,
+       aes(x = Agency, y = CO2, fill = Agency)) +
+  geom_col(width = 0.5) +
+  geom_text(
+  aes(label = round(CO2, 3)),
+  vjust = -0.5,
+  size = 4
+) +
+  scale_fill_manual(
+    values = c(
+      "City of Seattle" = "forestgreen",
+      "Median Agency" = "grey70"
+    )
+  ) +
+  labs(
+    title = "Seattle Leads in Low-Emission Transit",
+    subtitle = "Seattle produces 93.2% less CO2 per passenger-mile than the median agency",
+    x = NULL,
+    y = "Pounds of CO2 per passenger-mile",
+    caption = "Sources: National Transit Database (NTD); U.S. Energy Information Administration (EIA).\nComparison includes 284 qualifying agencies."
+  ) +
+  theme_minimal() +
+  theme(
+    plot.caption = element_text(
+      hjust = 0,
+      margin = margin(t = 20),
+      size = 9
+    ),
+    legend.position = "none",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+
+## Electric Transit Leadership Award--BART, California
+
+The **San Francisco Bay Area Rapid Transit District (BART)** receives the Electric Transit Leadership Award for combining an estimated 100% electrification rate with the highest electric passenger-miles among 285 agency candidates. 
+
+The electrification rate was estimated by dividing passenger-miles traveled on electric transit modes by total passenger-miles. Agencies were ranked by their estimated electrification percentages, with electric passenger-miles used to distinguish agencies achieving the same percentage.
+
+BART recorded approximately **794.5 million electric passenger-miles** at an estimated **100% electrification rate**. In comparison, the median estimated electrification rate among 285 qualifying agencies was 0%. Among agencies achieving 100%, BART also substantially exceeded the runner-up, Port Authority Trans-Hudson Corporation, which recorded approximately 298.8 million electric passenger-miles. BART ranked first in electric passenger-miles,setting a benchmark for electric transit operations across the industry. 
+
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 10
+#| fig-height: 7
+
+library(tidyverse)
+
+# Select top 10 agencies with 100% estimated electrification
+top_electric <- electrification |>
+  filter(
+    Total_UPT >= 1000000,
+    !is.na(Electrification_Pct),
+    Electrification_Pct >= 99.999
+  ) |>
+  arrange(desc(Electric_Passenger_Miles)) |>
+  slice_head(n = 5) |>
+  mutate(
+    Electric_Miles_M = Electric_Passenger_Miles / 1000000,
+    Agency_Label = if_else(
+      grepl("San Francisco Bay Area Rapid Transit", `Agency Name`),
+      "BART",
+      `Agency Name`
+    ),
+    Highlight = if_else(
+      Agency_Label == "BART",
+      "BART",
+      "Other Agencies"
+    )
+  )
+
+# Create horizontal bar chart
+ggplot(
+  top_electric,
+  aes(
+    x = reorder(Agency_Label, Electric_Miles_M),
+    y = Electric_Miles_M,
+    fill = Highlight
+  )
+) +
+  geom_col(width = 0.7) +
+  geom_text(
+  aes(label = round(Electric_Miles_M, 1)),
+  hjust = -0.2,
+  size = 4
+) +
+  coord_flip() +
+  scale_y_continuous(
+  expand = expansion(mult = c(0, 0.15))
+) +
+  scale_fill_manual(
+    values = c(
+      "BART" = "forestgreen",
+      "Other Agencies" = "grey70"
+    )
+  ) +
+  labs(
+    title = "BART Leads in Electric Transit",
+    subtitle = "Top 5 agencies with 100% estimated electrification",
+    x = NULL,
+    y = "Electric passenger-miles (millions)",
+    caption = paste(
+      "Agencies with at least 1 million annual passenger trips.",
+      "\nSource: National Transit Database (NTD).",
+      "Electrification estimated by transit mode."
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold"),
+    plot.caption = element_text(
+      hjust = 0,
+      margin = margin(t = 20),
+      size = 9
+    )
+  )
+```
+
