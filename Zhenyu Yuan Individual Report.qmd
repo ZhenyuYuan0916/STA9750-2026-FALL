@@ -1,0 +1,404 @@
+---
+title: "Crude Awakening SQ2:How does change in oil prices affect total vehicle miles traveled?"
+---
+```{r}
+library(tidyverse)
+library(lubridate)
+library(patchwork)
+library(scales)
+options(timeout = 300)
+
+```
+
+
+# Retrieve Oil Price Data
+```{r}
+oil_url <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=MCOILWTICO"
+
+oil_raw <- read_csv("MCOILWTICO.csv")
+
+head(oil_raw)
+```
+
+# Retrieve VMT Data
+```{r}
+vmt_url <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=TRFVOLUSM227NFWA"
+
+vmt_raw <- read_csv("vmt.csv")
+
+head(vmt_raw)
+```
+# Prepare Oil Price Data
+```{r}
+oil_monthly <- oil_raw %>%
+  transmute(
+    month = observation_date,
+    oil_price = MCOILWTICO
+  ) %>%
+  filter(
+    month >= as.Date("2022-01-01"),
+    month <= as.Date("2026-12-01")
+  )
+
+head(oil_monthly)
+tail(oil_monthly)
+```
+
+
+
+# Prepare VMT Data
+```{r}
+vmt_monthly <- vmt_raw %>%
+  transmute(
+    month = observation_date,
+    vmt = TRFVOLUSM227NFWA
+  ) %>%
+  filter(
+    month >= as.Date("2022-01-01"),
+    month <= as.Date("2026-12-01")
+  )
+
+head(vmt_monthly)
+tail(vmt_monthly)
+```
+
+
+
+# Merge Datasets
+```{r}
+data <- inner_join(
+  oil_monthly,
+  vmt_monthly,
+  by = "month"
+) %>%
+  arrange(month)
+
+head(data)
+tail(data)
+```
+
+
+
+
+# Check Data Quality
+```{r}
+nrow(data)
+
+sum(is.na(data$oil_price))
+
+sum(is.na(data$vmt))
+
+range(data$month)
+
+summary(data)
+
+stopifnot(
+  !anyNA(data$oil_price),
+  !anyNA(data$vmt),
+  all(data$month == seq(
+    min(data$month),
+    max(data$month),
+    by = "month"
+  ))
+)
+
+```
+
+
+# Visualization 1--Historical Monthly Trends
+## WTI Crude Oil Prices
+```{r}
+p1 <- ggplot(data, aes(x = month, y = oil_price)) +
+  geom_line(
+    color = "#C65B47",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "WTI Crude Oil Prices",
+    x = NULL,
+    y = "Dollars per barrel"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(size = 13)
+  )
+
+p1
+```
+## Vehicle Miles Traveled
+```{r}
+p2 <- ggplot(data, aes(x = month, y = vmt / 1000)) +
+  geom_line(
+    color = "#286D80",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "Total Vehicle Miles Traveled",
+    x = NULL,
+    y = "Billions of miles"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(size = 13)
+  )
+
+p2
+```
+### Combine P1 and P2
+```{r}
+final_plot <- (p1 / p2) +
+  plot_annotation(
+    title = "Crude Oil Prices and Driving Activity in the U.S.",
+    subtitle = paste0(
+      "Monthly trends | ",
+      format(min(data$month), "%B %Y"),
+      " - ",
+      format(max(data$month), "%B %Y")
+    ),
+    caption = "Sources: EIA and FHWA, via FRED",
+    theme = theme(
+      plot.title = element_text(
+        size = 24,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(size = 15),
+      plot.caption = element_text(
+        size = 11,
+        color = "grey40"
+      ),
+      plot.margin = margin(15, 25, 15, 25)
+    )
+  )
+
+final_plot
+```
+# Calculate Year-over-Year Changes
+```{r}
+data_change <- data %>%
+  mutate(
+    oil_change = (
+      oil_price / lag(oil_price, 12) - 1
+    ) * 100,
+    vmt_change = (
+      vmt / lag(vmt, 12) - 1
+    ) * 100
+  ) %>%
+  filter(
+    !is.na(oil_change),
+    !is.na(vmt_change)
+  )
+
+head(data_change)
+tail(data_change)
+
+# Calculate Correlation
+correlation <- cor(
+  data_change$oil_change,
+  data_change$vmt_change
+)
+
+correlation
+```
+## Visualization 2--Relationship Between Oil Prices and Driving
+```{r}
+p3 <- ggplot(
+  data_change,
+  aes(x = oil_change, y = vmt_change)
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "grey75"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "grey75"
+  ) +
+  geom_point(
+    color = "#286D80",
+    size = 3,
+    alpha = 0.75
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "#C65B47",
+    linewidth = 1.2,
+    se = TRUE
+  ) +
+  labs(
+    title = "Crude Oil Prices vs. Driving Changes",
+    subtitle = paste0(
+      "Year-over-year changes | ",
+      format(min(data_change$month), "%b %Y"),
+      " - ",
+      format(max(data_change$month), "%b %Y"),
+      " | r = ",
+      round(correlation, 2)
+    ),
+    x = "Change in crude oil prices (%)",
+    y = "Change in vehicle miles traveled (%)",
+    caption = "Sources: EIA and FHWA, via FRED"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 20,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 13),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    plot.caption = element_text(
+      size = 10,
+      color = "grey40"
+    ),
+    plot.margin = margin(15, 25, 15, 25)
+  )
+
+p3
+```
+# Export Both Visualizations
+ggsave(
+  "oil_vmt_trends.png",
+  plot = final_plot,
+  width = 12,
+  height = 6.75,
+  dpi = 300
+)
+
+ggsave(
+  "oil_vmt_scatterplot.png",
+  plot = p3,
+  width = 12,
+  height = 6.75,
+  dpi = 300
+)
+
+
+## Focus on 2026
+```{r}
+data_2026 <- data_change %>%
+  filter(year(month) == 2026) %>%
+  select(
+    month,
+    oil_price,
+    vmt,
+    oil_change,
+    vmt_change
+  )
+
+data_2026
+```
+## Compare 2026 with Historical Patterns
+```{r}
+data_2026 <- data_change %>%
+  filter(year(month) == 2026) %>%
+  select(
+    month,
+    oil_price,
+    vmt,
+    oil_change,
+    vmt_change
+  )
+
+data_2026
+```
+### Highlight 2026 in the Scatterplot
+```{r}
+data_comparison <- data_change %>%
+  mutate(
+    period = if_else(
+      year(month) == 2026,
+      "2026",
+      "2023-2025"
+    )
+  )
+
+head(data_comparison)
+
+historical_correlation <- data_comparison %>%
+  filter(period == "2023-2025") %>%
+  summarise(
+    correlation = cor(oil_change, vmt_change)
+  )
+
+historical_correlation
+
+p4 <- ggplot(
+  data_comparison,
+  aes(x = oil_change, y = vmt_change)
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "grey75"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "grey75"
+  ) +
+  geom_smooth(
+    data = filter(
+      data_comparison,
+      period == "2023-2025"
+    ),
+    method = "lm",
+    color = "#286D80",
+    linewidth = 1.2,
+    se = TRUE
+  ) +
+  geom_point(
+    aes(color = period),
+    size = 3,
+    alpha = 0.85
+  ) +
+  scale_color_manual(
+    values = c(
+      "2023-2025" = "#286D80",
+      "2026" = "#C65B47"
+    )
+  ) +
+  labs(
+    title = "Driving Activity in 2026 vs. Historical Patterns",
+    subtitle = "Year-over-year changes in WTI crude oil prices and VMT",
+    x = "Change in crude oil prices (%)",
+    y = "Change in vehicle miles traveled (%)",
+    color = NULL,
+    caption = "Sources: EIA and FHWA, via FRED"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 20,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 13),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "top",
+    plot.caption = element_text(
+      size = 10,
+      color = "grey40"
+    ),
+    plot.margin = margin(15, 25, 15, 25)
+  )
+
+p4
+
+```
+# Export
+ggsave(
+  "oil_vmt_2026_comparison.png",
+  plot = p4,
+  width = 12,
+  height = 6.75,
+  dpi = 300
+)
