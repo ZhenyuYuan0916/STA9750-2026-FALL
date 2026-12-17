@@ -1,0 +1,622 @@
+---
+title: "Crude Awakening SQ2:How does change in oil prices affect total vehicle miles traveled?"
+
+author: Zhenyu Yuan
+---
+
+---
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-tools: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+<style>
+
+body {
+  background-color: #F7F9F9;
+  color: #2F3A3A;
+  line-height: 1.8;
+}
+
+h1.title {
+  color: #286D80;
+  font-weight: 700;
+}
+
+h2 {
+  color: #286D80;
+  border-bottom: 2px solid #C65B47;
+  padding-bottom: 7px;
+  margin-top: 32px;
+}
+
+h3 {
+  color: #3F7885;
+  font-weight: 600;
+  margin-top: 24px;
+}
+
+a {
+  color: #286D80;
+}
+
+#TOC {
+  background-color: #EEF3F3;
+  border-left: 4px solid #286D80;
+  padding: 16px;
+  border-radius: 8px;
+}
+
+blockquote {
+  background-color: #F1F4F4;
+  border-left: 4px solid #C65B47;
+  padding: 12px 16px;
+  border-radius: 5px;
+}
+
+pre {
+  background-color: #F1F3F3;
+  border: 1px solid #D7DEDE;
+  border-radius: 6px;
+  padding: 12px;
+}
+
+code {
+  color: #286D80;
+}
+
+figcaption {
+  color: #667070;
+  font-size: 0.95em;
+  font-style: italic;
+}
+
+table {
+  background-color: #FFFFFF;
+}
+
+thead {
+  background-color: #E7EFF0;
+}
+
+hr {
+  border-top: 1px solid #D4DEDE;
+}
+
+</style>
+
+
+# Introduction
+Oil prices affect one of the most common costs faced by American consumers: transportation. When crude oil prices rise, gasoline prices often rise as well, increasing the cost of driving. Consumers may respond by reducing unnecessary trips, using other forms of transportation, or otherwise changing how much they drive. For this reason, driving activity provides one useful way to observe how consumers respond to changes in energy costs.
+
+The overarching question for our group project is *How do oil prices influence consumer behavior?* My specific question focuses on one important dimension of that broader question: *How do changes in oil prices affect total vehicle miles traveled in the United States?* **Vehicle Miles Traveled (VMT)** measures the total amount of driving occurring across the country and therefore provides a direct indicator of transportation behavior.
+
+This report examines monthly U.S. crude oil prices and VMT from 2022 through 2026. I first examine the historical patterns in both series, then compare year-over-year changes in oil prices with year-over-year changes in VMT. Finally, I focus specifically on 2026 to determine whether recent driving behavior follows the relationship observed during earlier years. The analysis is intended to identify patterns and associations rather than establish a definitive causal effect, since driving behavior may also be influenced by employment, income, seasonality, gasoline prices, travel demand, and other economic conditions.
+
+# Data Preparation 
+```{r}
+library(tidyverse)
+library(lubridate)
+library(patchwork)
+library(scales)
+library(gt)
+options(timeout = 300)
+
+```
+
+
+## 1. Retrieve Oil Price Data
+The first dataset provides monthly West Texas Intermediate (WTI) crude oil prices. WTI is used as the oil-price measure because it provides a consistent monthly indicator of changes in U.S. crude oil market conditions. The data are obtained from FRED and is originally from the U.S. Energy Information Administration.
+
+The dataset already provides available monthly data, so there are no additional aggregation or calculation steps required for analysis. 
+
+```{r}
+oil_url <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=MCOILWTICO"
+
+oil_raw <- read_csv("MCOILWTICO.csv")
+
+head(oil_raw)
+```
+After reading the data, I inspect the first several observations using head(). This provides a basic check that the file has been loaded correctly, the expected date and price variables are present, and the observations are organized at a monthly frequency.
+
+## 2. Retrieve VMT Data
+The second dataset measures monthly Vehicle Miles Traveled in the United States. The series is provided through FRED and is originally from the Federal Highway Administration. VMT represents the total distance traveled by vehicles and is therefore used in this analysis as the primary measure of driving behavior.
+```{r}
+vmt_url <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=TRFVOLUSM227NFWA"
+
+vmt_raw <- read_csv("vmt.csv")
+
+head(vmt_raw)
+```
+Using a national monthly series makes it possible to compare changes in driving activity with changes in oil prices over the same time periods. Both datasets are monthly, so they can later be joined directly by month.
+
+I also inspect the first observations to verify that the dataset was imported correctly and that the expected monthly date and VMT variables are available.
+
+## 3. Prepare Oil Price Data
+The raw oil-price dataset contains the FRED variable name MCOILWTICO. To make the dataset easier to interpret throughout the rest of the analysis, I rename the date variable to month and the oil-price measure to oil_price.
+
+I then restrict the analysis to observations beginning in January 2022. This creates a consistent study period focused on recent changes in oil prices and consumer behavior while still providing several years of historical information for comparison with 2026.
+```{r}
+oil_monthly <- oil_raw %>%
+  transmute(
+    month = observation_date,
+    oil_price = MCOILWTICO
+  ) %>%
+  filter(
+    month >= as.Date("2022-01-01"),
+    month <= as.Date("2026-12-01")
+  )
+
+head(oil_monthly)
+tail(oil_monthly)
+```
+The resulting dataset contains one observation per month and two variables: the month and the average WTI crude oil price for that month. I inspect both the beginning and end of the resulting dataset to confirm that the filtering produced the intended time period.
+
+
+## 4. Prepare VMT Data
+The VMT data are prepared in the same way. I rename observation_date to month and the original FRED series name to the clearer variable name vmt.
+
+The data are then restricted to the same study period used for oil prices. Applying identical date restrictions is important because the two series must represent the same months before their relationship can be analyzed.
+```{r}
+vmt_monthly <- vmt_raw %>%
+  transmute(
+    month = observation_date,
+    vmt = TRFVOLUSM227NFWA
+  ) %>%
+  filter(
+    month >= as.Date("2022-01-01"),
+    month <= as.Date("2026-12-01")
+  )
+
+head(vmt_monthly)
+tail(vmt_monthly)
+```
+The resulting dataset contains one monthly measure of driving activity for each available month. Checking the first and final observations confirms that the time range is consistent with the oil-price dataset.
+
+
+## 5. Merge Datasets
+After preparing the datasets separately, I combine them using the month variable. I used  inner_join() to keep only months that appear in both datasets. This ensures that every row used in the subsequent analysis contains both an oil-price observation and a VMT observation.
+```{r}
+data <- inner_join(
+  oil_monthly,
+  vmt_monthly,
+  by = "month"
+) %>%
+  arrange(month)
+
+head(data)
+tail(data)
+```
+The joined dataset is then arranged by time. Each row represents one month and includes the WTI crude oil price and total U.S. vehicle miles traveled for that same month.
+
+Now that the datasets are joined successfully, they are ready for further analysis throughout the rest of the report. 
+
+
+## 6. Check Data Quality
+Before analyzing the relationship between oil prices and VMT, I perform several data-quality checks.
+
+First, nrow(data) confirms the number of monthly observations available after the two datasets are joined. I separately check the oil-price and VMT variables for missing values. The date range is also examined to confirm the actual period covered by the merged data.
+
+The summary() output provides an initial view of the distributions and ranges of both variables. This check can help identify values that are clearly outside the expected range or other potential irregularities that should be investigated before analysis.
+```{r}
+nrow(data)
+
+sum(is.na(data$oil_price))
+
+sum(is.na(data$vmt))
+
+range(data$month)
+
+summary(data)
+
+stopifnot(
+  !anyNA(data$oil_price),
+  !anyNA(data$vmt),
+  all(data$month == seq(
+    min(data$month),
+    max(data$month),
+    by = "month"
+  ))
+)
+
+```
+The final `stopifnot()` statement provides an automated data-quality check before the analysis proceeds. It makes sure that the oil-price and VMT series contain no missing values and that the monthly observations follow a continuous sequence. If any of these conditions are not met, the code stops rather than allowing the analysis to continue with incomplete or misaligned data.
+
+These checks are especially important for the year-over-year calculations used later in the report. Because the analysis relies on a twelve-month lag, any missing month could cause misalignment for the comparison period and produce an inaccurate estimate of annual change.
+
+# Historical Trends in Oil Prices and Driving Activity
+Before examining the statistical relationship between the variables, it is useful to specify that oil prices and driving activity may both experience long-term movements, short-term shocks, and seasonal patterns. Therefore, I plot the two series separately to find out their individual changing patterns first before calculating correlations.
+
+## WTI Crude Oil Prices
+```{r}
+p1 <- ggplot(data, aes(x = month, y = oil_price)) +
+  geom_line(
+    color = "#C65B47",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "WTI Crude Oil Prices",
+    x = NULL,
+    y = "Dollars per barrel"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(size = 13)
+  )
+
+p1
+```
+This graph shows the monthly WTI crude oil prices during the study period. Oil prices changed quite a lot over time instead of following a steady trend. This is useful for my analysis because my specific question focuses on how changes in oil prices may be related to changes in driving behavior.
+
+Looking at the time series first also gives more context before moving to the correlation analysis. Instead of only seeing one correlation number, the graph shows when oil prices increased or decreased and how long those changes lasted.
+
+
+## Vehicle Miles Traveled
+```{r}
+p2 <- ggplot(data, aes(x = month, y = vmt / 1000)) +
+  geom_line(
+    color = "#286D80",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "Total Vehicle Miles Traveled",
+    x = NULL,
+    y = "Billions of miles"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(size = 13)
+  )
+
+p2
+```
+The VMT series shows a noticeably different pattern. Driving activity changes over time, but it also displays repeated fluctuations that are consistent with the seasonal pattern (more driving in summer and less in winter). Americans do not drive the same amount in every month of the year, so a comparison of raw monthly VMT values could potentially confuse seasonal travel patterns with responses to oil prices.
+
+Rather than simply correlating the raw level of oil prices with the raw level of VMT, I compare year-over-year percentage changes. This allows each month's driving activity to be compared with the same month of the previous year and therefore reduces the influence of recurring seasonal patterns.
+
+
+## Combined Historical View
+```{r}
+final_plot <- (p1 / p2) +
+  plot_annotation(
+    title = "Crude Oil Prices and Driving Activity in the U.S.",
+    subtitle = paste0(
+      "Monthly trends | ",
+      format(min(data$month), "%B %Y"),
+      " - ",
+      format(max(data$month), "%B %Y")
+    ),
+    caption = "Sources: EIA and FHWA, via FRED",
+    theme = theme(
+      plot.title = element_text(
+        size = 24,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(size = 15),
+      plot.caption = element_text(
+        size = 11,
+        color = "grey40"
+      ),
+      plot.margin = margin(15, 25, 15, 25)
+    )
+  )
+
+final_plot
+```
+The combined figure shows the oil-price and VMT trends together while keeping their different scales. It does not indicate that changes in one variable directly cause changes in the other, but to compare how the two series move over the same period.
+
+The figure shows that oil prices and VMT do not follow the same pattern consistently. In some periods, higher oil prices are associated with weaker driving activity, while in others, VMT continues to rise even when oil prices change. This suggests that oil prices may affect driving behavior, but other factors are also likely to influence how much people drive.
+
+
+## Calculate Year-over-Year Changes
+The raw series present two analytical problems. First, VMT contains substantial seasonal variation. Second, comparing levels can produce misleading relationships when both variables are changing over time for unrelated reasons.
+
+To address these issues, I calculate the year-over-year percentage change in both variables:
+
+**Oil Price Change = (Current Oil Price / Oil Price 12 Months Earlier − 1) × 100**
+
+**VMT Change = (Current VMT / VMT 12 Months Earlier − 1) × 100**
+```{r}
+data_change <- data %>%
+  mutate(
+    oil_change = (
+      oil_price / lag(oil_price, 12) - 1
+    ) * 100,
+    vmt_change = (
+      vmt / lag(vmt, 12) - 1
+    ) * 100
+  ) %>%
+  filter(
+    !is.na(oil_change),
+    !is.na(vmt_change)
+  )
+
+head(data_change)
+tail(data_change)
+
+# Calculate Correlation
+correlation <- cor(
+  data_change$oil_change,
+  data_change$vmt_change
+)
+
+correlation
+```
+Using a twelve-month lag compares each month with the same month in the previous year. This is particularly useful for VMT because driving has a seasonal pattern. For example, January is compared with the previous January and July with the previous July, rather than comparing months that may naturally have very different levels of driving.
+
+Because the first twelve months do not have observations from the previous year within the selected period, year-over-year changes cannot be calculated for those months and they are excluded from this part of the analysis.
+
+I then calculate the Pearson correlation between year-over-year changes in oil prices and VMT. The resulting correlation is **`r round(correlation, 2)`**. The negative correlation suggests that larger increases in oil prices tend to be associated with weaker growth in driving. However, the size of the correlation also shows that oil-price changes explain only part of the variation in VMT.
+
+
+# Relationship Between Oil Prices and Driving
+```{r}
+p3 <- ggplot(
+  data_change,
+  aes(x = oil_change, y = vmt_change)
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "grey75"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "grey75"
+  ) +
+  geom_point(
+    color = "#286D80",
+    size = 3,
+    alpha = 0.75
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "#C65B47",
+    linewidth = 1.2,
+    se = TRUE
+  ) +
+  labs(
+    title = "Crude Oil Prices vs. Driving Changes",
+    subtitle = paste0(
+      "Year-over-year changes | ",
+      format(min(data_change$month), "%b %Y"),
+      " - ",
+      format(max(data_change$month), "%b %Y"),
+      " | r = ",
+      round(correlation, 2)
+    ),
+    x = "Change in crude oil prices (%)",
+    y = "Change in vehicle miles traveled (%)",
+    caption = "Sources: EIA and FHWA, via FRED"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 20,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 13),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    plot.caption = element_text(
+      size = 10,
+      color = "grey40"
+    ),
+    plot.margin = margin(15, 25, 15, 25)
+  )
+
+p3
+```
+I then created a scatter plot to provide a more direct visualization of the relationship between changes in oil prices and changes in driving.Each point represents one month. The x-axis represents the year-over-year percentage change in WTI crude oil prices, while the y-axis represents the year-over-year percentage change in VMT.
+
+The x-axis and y-axis divide the scatter plot into four regions. Observations to the right of zero represent months when oil prices were higher than in the same month one year earlier. Observations below zero represent months when VMT was lower than one year earlier.
+
+The fitted regression line summarizes the overall direction of the relationship. Its downward slope is consistent with the negative correlation we found. Larger increases in crude oil prices are generally associated with weaker growth in vehicle miles traveled.
+
+However, the observations remain widely dispersed around the fitted line. This variation suggests that oil prices are related to driving behavior but explain only part of the changes in VMT. Travel options may also be affected by other factors such as employment, income, weather, commuting needs,and broader economic conditions.
+
+
+
+## Focus on 2026
+I next focus specifically on year 2026 because that's our main interest research year in the overarching question. 
+```{r}
+data_2026 <- data_change %>%
+  filter(year(month) == 2026) %>%
+  select(
+    month,
+    oil_price,
+    vmt,
+    oil_change,
+    vmt_change
+  )
+
+data_2026 %>%
+  mutate(
+    month = format(month, "%b %Y"),
+    oil_price = round(oil_price, 1),
+    vmt = round(vmt / 1000, 1),
+    oil_change = round(oil_change, 1),
+    vmt_change = round(vmt_change, 1)
+  ) %>%
+  gt() %>%
+  cols_label(
+    month = "Month",
+    oil_price = "WTI Oil Price ($/barrel)",
+    vmt = "VMT (billion miles)",
+    oil_change = "Oil Price YoY Change (%)",
+    vmt_change = "VMT YoY Change (%)"
+  ) %>%
+  tab_header(
+    title = "Oil Prices and Vehicle Miles Traveled in 2026"
+  )
+```
+This table focuses on the 2026 observations and includes both the original values and the year-over-year changes. Looking at 2026 separately helps show whether the relationship between oil prices and VMT is still similar to the pattern seen in the earlier years.
+
+
+In March through May 2026, year-over-year oil-price increases became much larger, reaching more than 60 percent in May. However, the corresponding changes in VMT remained relatively small. This provides a useful example of why the overall relationship is negative but not particularly strong. Even during months with substantial increases in oil prices, driving activity did not decline by the same amount.
+
+
+## Compare 2026 with Historical Patterns
+
+For better comparison and interpretation, I classify each observation into either the historical period or 2026.
+```{r}
+data_2026 <- data_change %>%
+  filter(year(month) == 2026) %>%
+  select(
+    month,
+    oil_price,
+    vmt,
+    oil_change,
+    vmt_change
+  )
+
+data_2026
+```
+The historical correlation serves as a benchmark based only on observations from earlier years. I excluded the 2026 observations from this calculation so that the historical relationship could be established independently and provided a clearer picture for evaluation. 
+
+
+
+
+# Highlight 2026 in the Scatterplot
+```{r}
+data_comparison <- data_change %>%
+  mutate(
+    period = if_else(
+      year(month) == 2026,
+      "2026",
+      "2023-2025"
+    )
+  )
+
+head(data_comparison)
+
+historical_correlation <- data_comparison %>%
+  filter(period == "2023-2025") %>%
+  summarise(
+    correlation = cor(oil_change, vmt_change)
+  )
+
+historical_correlation
+
+p4 <- ggplot(
+  data_comparison,
+  aes(x = oil_change, y = vmt_change)
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "grey75"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "grey75"
+  ) +
+  geom_smooth(
+    data = filter(
+      data_comparison,
+      period == "2023-2025"
+    ),
+    method = "lm",
+    color = "#286D80",
+    linewidth = 1.2,
+    se = TRUE
+  ) +
+  geom_point(
+    aes(color = period),
+    size = 3,
+    alpha = 0.85
+  ) +
+  scale_color_manual(
+    values = c(
+      "2023-2025" = "#286D80",
+      "2026" = "#C65B47"
+    )
+  ) +
+  labs(
+    title = "Driving Activity in 2026 vs. Historical Patterns",
+    subtitle = "Year-over-year changes in WTI crude oil prices and VMT",
+    x = "Change in crude oil prices (%)",
+    y = "Change in vehicle miles traveled (%)",
+    color = NULL,
+    caption = "Sources: EIA and FHWA, via FRED"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title = element_text(
+      size = 20,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 13),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "top",
+    plot.caption = element_text(
+      size = 10,
+      color = "grey40"
+    ),
+    plot.margin = margin(15, 25, 15, 25)
+  )
+
+p4
+
+```
+This figure uses the earlier observations to establish the historical relationship between year-over-year changes in oil prices and VMT, while highlighting the 2026 observations separately.
+
+The fitted line is based on the 2023–2025 period and serves as the historical reference pattern. The 2026 observations can then be evaluated based on how closely they align with this earlier relationship.
+
+If the 2026 points remain relatively close to the historical fitted line, this would suggest that recent driving behavior is broadly consistent with the pattern observed in prior years. If they deviate more noticeably, it may indicate that other economic or behavioral factors have become more important in shaping VMT during 2026.
+
+# Answer to the Specific Question
+The analysis provides evidence of a negative relationship between year-over-year changes in crude oil prices and changes in U.S. vehicle miles traveled. In general, larger increases in oil prices are associated with weaker growth in VMT. This pattern is supported by both the negative correlation and the downward slope of the fitted relationship in the scatter plot.
+
+At the same time, the relationship is not strong enough to suggest that oil prices are the primary factor determining driving behavior. The observations are widely distributed around the fitted line, indicating that months with similar oil-price changes can still experience different levels of change in VMT.
+
+Higher oil prices appear to place some downward pressure on driving activity, but the effect is moderate and interacts with other factors that influence transportation decisions. 
+
+# Connection to the Overarching Question
+Driving provides an important aspect of consumer behavior. Transportation costs can directly affect household decisions related to mobility and travel.
+
+The results from this analysis suggest that consumers respond to higher energy costs to some extent through changes in driving behavior. The negative relationship between oil-price changes and VMT changes indicates that higher prices are associated with weaker growth in driving activity. However, the moderate relationship also suggests that oil prices are only one of many factors that influence how much people drive. Even when oil prices increase, people may still need to drive for work, school, or other daily activities,especially for areas where public transportation is not easily accessible. 
+
+
+# Limitations and Further Analysis
+There are several limitations to consider. First, the analysis uses national VMT data, which may hide regional differences in transportation options and driving needs.
+
+Second, VMT includes both discretionary and necessary travel. Consumers may reduce optional trips while continuing to drive for work, school, or other essential activities, which can limit changes in total VMT.
+
+Future analysis could include retail gasoline prices, regional VMT, public-transit ridership, and other economic variables to provide a more detailed view of how consumers respond to changes in energy costs.
+
+# Conclusion
+
+This report examined the relationship between changes in crude oil prices and U.S. vehicle miles traveled. The results show a negative association, with larger increases in oil prices generally linked to weaker growth in VMT.
+
+The 2026 observations were also compared with the historical pattern to see whether the relationship remained consistent in the most recent year.
+
+Overall, oil prices appear to influence driving behavior, but the effect is more limited than we initially expected. This suggests that higher energy costs may reduce some driving, while many necessary trips remain unchanged.
+
+
+# Data Sources
+
+- [EIA – WTI Crude Oil Price](https://fred.stlouisfed.org/series/MCOILWTICO)
+- [FHWA – Vehicle Miles Traveled, via FRED](https://fred.stlouisfed.org/series/TRFVOLUSM227NFWA)
+
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+ChatGPT was used to help write codes and generate graphs in this project, but all non-code text was written by me without the use of any Generative AI tools. 
+
+:::
